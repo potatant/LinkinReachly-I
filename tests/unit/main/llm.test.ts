@@ -191,6 +191,71 @@ describe('composeMessageDetailed', () => {
     expect(result.body).toBe('AI hi Sam')
     expect(result.variant).toBe('T0-llm')
   })
+
+  it('expands placeholders before the 280-char check so valid messages are not discarded', async () => {
+    // The LLM returns a message with {firstName} still literal. Raw length is 284 chars
+    // (over the 280 limit), but after expansion with a short name ("Jo") it becomes
+    // 275 chars — well within the limit. The correct behaviour is to use the LLM
+    // body; a bug where fillTemplate is called AFTER the length guard would instead
+    // discard this message and fall back to the template.
+    // Construct a message that is 281 chars with the literal placeholder "{firstName}"
+    // but only 272 chars after it is expanded to the short name "Jo".
+    // {firstName} = 11 chars, "Jo" = 2 chars, saving 9 chars: 281 - 9 = 272.
+    const longBodyWithPlaceholder = 'Hi {firstName}, ' + 'A'.repeat(265)
+    // Sanity-check lengths before running the async path.
+    expect(longBodyWithPlaceholder.length).toBeGreaterThan(280)
+    expect(longBodyWithPlaceholder.replace('{firstName}', 'Jo').length).toBeLessThanOrEqual(280)
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ variant_index: 0, body: longBodyWithPlaceholder }) } }]
+      })
+    } as Response)
+
+    const result = await composeMessageDetailed(
+      { ...baseSettings, llmEnabled: true },
+      { profileUrl: 'https://www.linkedin.com/in/jo/', firstName: 'Jo' },
+      {},
+      { executionId: 'generic_connection' }
+    )
+
+    // After expanding {firstName} → "Jo" the message fits in 280 chars, so it
+    // should arrive via the LLM route, not fall back to the template.
+    expect(result.route).toBe('llm')
+    expect(result.body).toContain('Jo')
+    expect(result.body.length).toBeLessThanOrEqual(280)
+  })
+
+  it('custom prompt appends variant_index equal to the last template index, not always zero', async () => {
+    // With Math.min(templates.length - 1, 0) the appended JSON example always
+    // shows variant_index: 0, telling the LLM that 0 is the only valid choice
+    // even when multiple templates exist.  The fix changes Math.min → Math.max
+    // so the example reflects the actual upper bound.
+    let capturedSystemPrompt = ''
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, opts) => {
+      const body = JSON.parse(typeof opts?.body === 'string' ? opts.body : '{}') as {
+        messages?: Array<{ role?: string; content?: string }>
+      }
+      capturedSystemPrompt = body.messages?.[0]?.content ?? ''
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ message: { content: '{"variant_index":2,"body":"Hi Jo"}' } }] })
+      } as Response
+    })
+
+    const threeTemplates = ['Template A', 'Template B', 'Template C']
+    await composeMessageDetailed(
+      { ...baseSettings, llmEnabled: true, templates: threeTemplates, customOutreachPrompt: 'Be brief.' },
+      { profileUrl: 'https://www.linkedin.com/in/jo/', firstName: 'Jo' },
+      {},
+      { executionId: 'generic_connection' }
+    )
+
+    // The appended output instruction must show the highest valid index (2),
+    // not 0, so the LLM knows it can select any of the three templates.
+    expect(capturedSystemPrompt).toContain('"variant_index": 2')
+  })
 })
 
 describe('detectJobIntent', () => {
